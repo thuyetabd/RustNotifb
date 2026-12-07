@@ -1,0 +1,719 @@
+#[cfg(windows)]
+mod win_impl {
+    use crate::autostart;
+    use crate::config::AppConfig;
+    use crate::cookies::CookieBundle;
+    use crate::notify::open_business_suite;
+    use crate::sound::ring_bell;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use tokio::sync::watch;
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateFontW, DeleteObject, COLOR_BTNFACE, HFONT,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NOSOUND, NIIF_USER,
+        NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+        GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
+        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+        SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+        BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
+        ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, ICONINFO, IDC_ARROW, MB_ICONERROR,
+        MB_ICONINFORMATION, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SIZE_MINIMIZED, SM_CXSCREEN,
+        SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
+        WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+        WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    };
+
+    const WM_APP_TRAY: u32 = WM_APP + 1;
+    const WM_APP_STATUS: u32 = WM_APP + 2;
+    const WM_APP_NOTIFY: u32 = WM_APP + 3;
+
+    const ID_STATUS_LABEL: usize = 1001;
+    const ID_COOKIE_EDIT: usize = 1002;
+    const ID_BTN_SAVE: usize = 1003;
+    const ID_BTN_TEST: usize = 1004;
+    const ID_BTN_OPEN_WEB: usize = 1005;
+    const ID_CHK_AUTOSTART: usize = 1006;
+    const ID_BTN_TRAY: usize = 1007;
+
+    const MENU_OPEN_UI: usize = 2001;
+    const MENU_OPEN_WEB: usize = 2002;
+    const MENU_TEST_SOUND: usize = 2003;
+    const MENU_EXIT: usize = 2004;
+
+    const BM_GETCHECK: u32 = 0x00F0;
+    const BM_SETCHECK: u32 = 0x00F1;
+    const EM_SETLIMITTEXT: u32 = 0x00C5;
+    const TRAY_UID: u32 = 1;
+
+    struct AppState {
+        cookies_path: PathBuf,
+        custom_wav: Option<PathBuf>,
+        bell_repeats: u32,
+        reload_tx: watch::Sender<u64>,
+        status_text: String,
+        detected_page_id: Option<String>,
+        pending_notif: Option<(String, String)>,
+        tray_icon: isize,
+        status_hwnd: isize,
+        edit_hwnd: isize,
+        chk_hwnd: isize,
+    }
+
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+    static APP_STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn copy_wide_into(src: &str, dst: &mut [u16]) {
+        dst.fill(0);
+        for (i, ch) in OsStr::new(src).encode_wide().take(dst.len().saturating_sub(1)).enumerate() {
+            dst[i] = ch;
+        }
+    }
+
+    /// Tạo icon 32x32 gọn nhẹ trong RAM (hình tròn xanh dương + biểu tượng chuông/mõ trắng)
+    unsafe fn create_app_icon() -> HICON {
+        const W: i32 = 32;
+        const H: i32 = 32;
+        let mut pixels = vec![0u8; (W * H * 4) as usize];
+        let mut mask = vec![0u8; ((W * H) / 8) as usize];
+
+        for y in 0..H {
+            for x in 0..W {
+                let dx = x as f32 - 15.5;
+                let dy = y as f32 - 15.5;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let idx = ((y * W + x) * 4) as usize;
+
+                if dist <= 14.5 {
+                    // Biểu tượng mõ/chuông trắng ở giữa
+                    let in_bell_body = (dx * dx / 36.0 + (dy + 1.0) * (dy + 1.0) / 42.0) <= 1.0;
+                    let in_bell_base = dy >= 4.0 && dy <= 7.0 && dx.abs() <= 7.5;
+                    let in_clapper = (dx * dx + (dy - 9.0) * (dy - 9.0)) <= 5.0;
+                    if in_bell_body || in_bell_base || in_clapper {
+                        // Trắng (BGRA)
+                        pixels[idx] = 255;
+                        pixels[idx + 1] = 255;
+                        pixels[idx + 2] = 255;
+                        pixels[idx + 3] = 255;
+                    } else {
+                        // Xanh dương Meta (#1877F2 -> BGRA)
+                        pixels[idx] = 242;
+                        pixels[idx + 1] = 119;
+                        pixels[idx + 2] = 24;
+                        pixels[idx + 3] = 255;
+                    }
+                } else {
+                    // Trong suốt ngoài hình tròn
+                    let bit_index = (y * W + x) as usize;
+                    mask[bit_index / 8] |= 1 << (7 - (bit_index % 8));
+                }
+            }
+        }
+
+        let hbm_color = CreateBitmap(W, H, 1, 32, pixels.as_ptr() as *const _);
+        let hbm_mask = CreateBitmap(W, H, 1, 1, mask.as_ptr() as *const _);
+
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&info);
+        DeleteObject(hbm_color as _);
+        DeleteObject(hbm_mask as _);
+        hicon
+    }
+
+    unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON) {
+        let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+        nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        nid.hIcon = hicon;
+        copy_wide_into("RustInbox — Báo tin nhắn Fanpage", &mut nid.szTip);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+
+    unsafe fn remove_tray_icon(hwnd: HWND) {
+        let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+        nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    unsafe fn push_tray_balloon(hwnd: HWND, hicon: HICON, title: &str, body: &str) {
+        let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+        nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_INFO | NIF_ICON;
+        nid.hIcon = hicon;
+        nid.dwInfoFlags = NIIF_USER | NIIF_NOSOUND;
+        copy_wide_into(title, &mut nid.szInfoTitle);
+        copy_wide_into(body, &mut nid.szInfo);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    pub fn update_status(text: &str) {
+        if let Some(lock) = APP_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                st.status_text = text.to_string();
+            }
+        }
+        let raw_hwnd = MAIN_HWND.load(Ordering::SeqCst);
+        if raw_hwnd != 0 {
+            unsafe {
+                PostMessageW(raw_hwnd as HWND, WM_APP_STATUS, 0, 0);
+            }
+        }
+    }
+
+    pub fn set_detected_page_id(page_id: Option<String>) {
+        if let Some(lock) = APP_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                st.detected_page_id = page_id;
+            }
+        }
+    }
+
+    pub fn show_tray_notification(title: &str, body: &str) {
+        if let Some(lock) = APP_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                st.pending_notif = Some((title.to_string(), body.to_string()));
+            }
+        }
+        let raw_hwnd = MAIN_HWND.load(Ordering::SeqCst);
+        if raw_hwnd != 0 {
+            unsafe {
+                PostMessageW(raw_hwnd as HWND, WM_APP_NOTIFY, 0, 0);
+            }
+        }
+    }
+
+    unsafe fn show_window_front(hwnd: HWND) {
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
+
+    unsafe fn read_edit_text(edit_hwnd: HWND) -> String {
+        let len = GetWindowTextLengthW(edit_hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(edit_hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+    }
+
+    unsafe fn handle_save_cookies(hwnd: HWND) {
+        let (edit_hwnd, cookies_path) = {
+            let Some(lock) = APP_STATE.get() else { return };
+            let st = lock.lock().unwrap();
+            (st.edit_hwnd as HWND, st.cookies_path.clone())
+        };
+
+        let raw = read_edit_text(edit_hwnd);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            let msg = to_wide("Bạn chưa dán nội dung Cookie JSON.");
+            let title = to_wide("RustInbox");
+            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+            return;
+        }
+
+        match CookieBundle::parse_json(trimmed) {
+            Ok(bundle) => {
+                if let Err(e) = fs::write(&cookies_path, trimmed) {
+                    let msg = to_wide(&format!("Không lưu được file cookies.json: {}", e));
+                    let title = to_wide("RustInbox — Lỗi lưu file");
+                    MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+                    return;
+                }
+                if let Some(lock) = APP_STATE.get() {
+                    let mut st = lock.lock().unwrap();
+                    let next_ver = *st.reload_tx.borrow() + 1;
+                    let _ = st.reload_tx.send(next_ver);
+                    st.status_text = format!(
+                        "Đã lưu {} cookie (c_user={}). Đang kết nối lại...",
+                        bundle.count, bundle.c_user
+                    );
+                }
+                PostMessageW(hwnd, WM_APP_STATUS, 0, 0);
+                let msg = to_wide(&format!(
+                    "Đã lưu thành công {} cookie!\nRustInbox đang tự động kết nối lại tới Meta Business Suite.",
+                    bundle.count
+                ));
+                let title = to_wide("RustInbox");
+                MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+            }
+            Err(e) => {
+                let msg = to_wide(&format!("Cookie JSON chưa hợp lệ:\n{}", e));
+                let title = to_wide("RustInbox — Lỗi định dạng");
+                MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+            }
+        }
+    }
+
+    unsafe fn handle_test_sound() {
+        let (custom_wav, repeats) = {
+            let Some(lock) = APP_STATE.get() else { return };
+            let st = lock.lock().unwrap();
+            (st.custom_wav.clone(), st.bell_repeats)
+        };
+        show_tray_notification(
+            "Tin nhắn mới tới Fanpage (Thử nghiệm)",
+            "Nhấp vào thông báo này để mở Meta Business Suite!",
+        );
+        std::thread::spawn(move || {
+            let _ = ring_bell(custom_wav.as_deref(), repeats);
+        });
+    }
+
+    unsafe fn handle_open_web() {
+        let page_id = APP_STATE
+            .get()
+            .and_then(|l| l.lock().ok())
+            .and_then(|st| st.detected_page_id.clone());
+        open_business_suite(page_id.as_deref());
+    }
+
+    unsafe fn handle_toggle_autostart(hwnd: HWND) {
+        let chk_hwnd = {
+            let Some(lock) = APP_STATE.get() else { return };
+            lock.lock().unwrap().chk_hwnd as HWND
+        };
+        let checked = SendMessageW(chk_hwnd, BM_GETCHECK, 0, 0) != 0;
+        let res = if checked {
+            autostart::install_autostart().map(|_| ())
+        } else {
+            autostart::remove_autostart()
+        };
+        if let Err(e) = res {
+            let msg = to_wide(&format!("Không thay đổi được tự khởi động Windows:\n{}", e));
+            let title = to_wide("RustInbox");
+            MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+            // Khôi phục trạng thái checkbox thực tế
+            let actual = if autostart::is_autostart_enabled() { 1 } else { 0 };
+            SendMessageW(chk_hwnd, BM_SETCHECK, actual, 0);
+        }
+    }
+
+    unsafe fn show_tray_menu(hwnd: HWND) {
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return;
+        }
+        AppendMenuW(hmenu, MF_STRING, MENU_OPEN_UI, to_wide("Mở giao diện RustInbox").as_ptr());
+        AppendMenuW(hmenu, MF_STRING, MENU_OPEN_WEB, to_wide("Mở Meta Business Suite").as_ptr());
+        AppendMenuW(hmenu, MF_STRING, MENU_TEST_SOUND, to_wide("Thử tiếng mõ & thông báo").as_ptr());
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
+        AppendMenuW(hmenu, MF_STRING, MENU_EXIT, to_wide("Thoát RustInbox").as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            core::ptr::null(),
+        );
+        DestroyMenu(hmenu);
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_APP_STATUS => {
+                if let Some(lock) = APP_STATE.get() {
+                    let (status_hwnd, text) = {
+                        let st = lock.lock().unwrap();
+                        (st.status_hwnd as HWND, st.status_text.clone())
+                    };
+                    if !status_hwnd.is_null() {
+                        let w = to_wide(&format!("Trạng thái: {}", text));
+                        SetWindowTextW(status_hwnd, w.as_ptr());
+                    }
+                }
+                0
+            }
+            WM_APP_NOTIFY => {
+                if let Some(lock) = APP_STATE.get() {
+                    let (hicon, notif) = {
+                        let mut st = lock.lock().unwrap();
+                        (st.tray_icon as HICON, st.pending_notif.take())
+                    };
+                    if let Some((title, body)) = notif {
+                        push_tray_balloon(hwnd, hicon, &title, &body);
+                    }
+                }
+                0
+            }
+            WM_APP_TRAY => {
+                let event = (lparam as u32) & 0xFFFF;
+                match event {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_window_front(hwnd),
+                    WM_RBUTTONUP => show_tray_menu(hwnd),
+                    NIN_BALLOONUSERCLICK => handle_open_web(),
+                    _ => {}
+                }
+                0
+            }
+            WM_COMMAND => {
+                let id = (wparam as usize) & 0xFFFF;
+                match id {
+                    ID_BTN_SAVE => handle_save_cookies(hwnd),
+                    ID_BTN_TEST => handle_test_sound(),
+                    ID_BTN_OPEN_WEB | MENU_OPEN_WEB => handle_open_web(),
+                    ID_CHK_AUTOSTART => handle_toggle_autostart(hwnd),
+                    ID_BTN_TRAY => {
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                    MENU_OPEN_UI => show_window_front(hwnd),
+                    MENU_TEST_SOUND => handle_test_sound(),
+                    MENU_EXIT => {
+                        remove_tray_icon(hwnd);
+                        DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_SIZE => {
+                if wparam as u32 == SIZE_MINIMIZED {
+                    ShowWindow(hwnd, SW_HIDE);
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CLOSE => {
+                // Đóng cửa sổ = thu nhỏ xuống khay hệ thống để tiếp tục chạy ngầm
+                ShowWindow(hwnd, SW_HIDE);
+                0
+            }
+            WM_DESTROY => {
+                remove_tray_icon(hwnd);
+                if let Some(lock) = APP_STATE.get() {
+                    let hicon = lock.lock().unwrap().tray_icon as HICON;
+                    if !hicon.is_null() {
+                        DestroyIcon(hicon);
+                    }
+                }
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn run_gui(
+        cfg: AppConfig,
+        cookies_path: PathBuf,
+        custom_wav: Option<PathBuf>,
+        start_in_tray: bool,
+        reload_tx: watch::Sender<u64>,
+    ) {
+        unsafe {
+            let class_name = to_wide("RustInboxMainWindowClass");
+
+            // Chặn mở trùng 2 bản RustInbox cùng lúc
+            let mutex_name = to_wide("Local\\RustInboxV04SingleInstance");
+            let _mutex = CreateMutexW(core::ptr::null(), 1, mutex_name.as_ptr());
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let existing = FindWindowW(class_name.as_ptr(), core::ptr::null());
+                if !existing.is_null() {
+                    show_window_front(existing);
+                }
+                return;
+            }
+
+            let hinstance = GetModuleHandleW(core::ptr::null());
+            let hicon = create_app_icon();
+
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: hicon,
+                hCursor: LoadCursorW(core::ptr::null_mut(), IDC_ARROW),
+                hbrBackground: (COLOR_BTNFACE + 1) as _,
+                lpszMenuName: core::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+
+            let win_w = 580;
+            let win_h = 465;
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let pos_x = ((screen_w - win_w) / 2).max(40);
+            let pos_y = ((screen_h - win_h) / 2).max(40);
+
+            let title = to_wide("RustInbox v0.4 — Báo tin nhắn Fanpage");
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                style,
+                pos_x,
+                pos_y,
+                win_w,
+                win_h,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                hinstance,
+                core::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            MAIN_HWND.store(hwnd as isize, Ordering::SeqCst);
+
+            let font_name = to_wide("Segoe UI");
+            let hfont: HFONT = CreateFontW(
+                -14,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                font_name.as_ptr(),
+            );
+
+            let static_cls = to_wide("STATIC");
+            let edit_cls = to_wide("EDIT");
+            let btn_cls = to_wide("BUTTON");
+
+            let status_hwnd = CreateWindowExW(
+                0,
+                static_cls.as_ptr(),
+                to_wide("Trạng thái: Đang khởi động...").as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                16,
+                14,
+                532,
+                24,
+                hwnd,
+                ID_STATUS_LABEL as _,
+                hinstance,
+                core::ptr::null(),
+            );
+
+            let label_cookie = CreateWindowExW(
+                0,
+                static_cls.as_ptr(),
+                to_wide("Dán mảng Cookie JSON (từ Cookie-Editor trên business.facebook.com):").as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                16,
+                46,
+                532,
+                20,
+                hwnd,
+                core::ptr::null_mut(),
+                hinstance,
+                core::ptr::null(),
+            );
+
+            let initial_cookie = fs::read_to_string(&cookies_path).unwrap_or_default();
+            let edit_hwnd = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                edit_cls.as_ptr(),
+                to_wide(&initial_cookie).as_ptr(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_VSCROLL
+                    | WS_TABSTOP
+                    | WS_BORDER
+                    | (ES_MULTILINE as u32)
+                    | (ES_AUTOVSCROLL as u32)
+                    | (ES_WANTRETURN as u32),
+                16,
+                70,
+                532,
+                250,
+                hwnd,
+                ID_COOKIE_EDIT as _,
+                hinstance,
+                core::ptr::null(),
+            );
+            SendMessageW(edit_hwnd, EM_SETLIMITTEXT, 512 * 1024, 0);
+
+            let btn_save = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("Lưu Cookie & Kết nối").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_DEFPUSHBUTTON as u32),
+                16,
+                334,
+                172,
+                34,
+                hwnd,
+                ID_BTN_SAVE as _,
+                hinstance,
+                core::ptr::null(),
+            );
+
+            let btn_test = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("Thử tiếng mõ & popup").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
+                198,
+                334,
+                170,
+                34,
+                hwnd,
+                ID_BTN_TEST as _,
+                hinstance,
+                core::ptr::null(),
+            );
+
+            let btn_web = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("Mở Business Suite").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
+                378,
+                334,
+                170,
+                34,
+                hwnd,
+                ID_BTN_OPEN_WEB as _,
+                hinstance,
+                core::ptr::null(),
+            );
+
+            let chk_hwnd = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("Khởi động cùng Windows (tự thu nhỏ xuống khay)").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_AUTOCHECKBOX as u32),
+                16,
+                384,
+                345,
+                26,
+                hwnd,
+                ID_CHK_AUTOSTART as _,
+                hinstance,
+                core::ptr::null(),
+            );
+            if autostart::is_autostart_enabled() {
+                SendMessageW(chk_hwnd, BM_SETCHECK, 1, 0);
+            }
+
+            let btn_tray = CreateWindowExW(
+                0,
+                btn_cls.as_ptr(),
+                to_wide("Thu nhỏ xuống khay").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | (BS_PUSHBUTTON as u32),
+                378,
+                380,
+                170,
+                32,
+                hwnd,
+                ID_BTN_TRAY as _,
+                hinstance,
+                core::ptr::null(),
+            );
+
+            for ctrl in [
+                status_hwnd,
+                label_cookie,
+                edit_hwnd,
+                btn_save,
+                btn_test,
+                btn_web,
+                chk_hwnd,
+                btn_tray,
+            ] {
+                SendMessageW(ctrl, WM_SETFONT, hfont as WPARAM, 1);
+            }
+
+            let _ = APP_STATE.set(Mutex::new(AppState {
+                cookies_path,
+                custom_wav,
+                bell_repeats: cfg.bell_repeats,
+                reload_tx,
+                status_text: "Đang khởi động...".to_string(),
+                detected_page_id: cfg.page_id.clone(),
+                pending_notif: None,
+                tray_icon: hicon as isize,
+                status_hwnd: status_hwnd as isize,
+                edit_hwnd: edit_hwnd as isize,
+                chk_hwnd: chk_hwnd as isize,
+            }));
+
+            add_tray_icon(hwnd, hicon);
+
+            if !start_in_tray {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+
+            let mut msg: MSG = core::mem::zeroed();
+            while GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            DeleteObject(hfont as _);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win_impl::{run_gui, set_detected_page_id, show_tray_notification, update_status};
+
+#[cfg(not(windows))]
+pub fn update_status(_text: &str) {}
+
+#[cfg(not(windows))]
+pub fn set_detected_page_id(_page_id: Option<String>) {}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn show_tray_notification(_title: &str, _body: &str) {}
