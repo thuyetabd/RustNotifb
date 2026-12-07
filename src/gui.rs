@@ -9,7 +9,7 @@ mod win_impl {
     use std::fs;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicI64, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicIsize, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
     use tokio::sync::watch;
     use windows_sys::Win32::Foundation::{
@@ -28,7 +28,7 @@ mod win_impl {
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
         GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+        MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
         SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
         BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
         ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, ICONINFO, IDC_ARROW, MB_ICONERROR,
@@ -93,6 +93,7 @@ mod win_impl {
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
     static CURRENT_SEQ: AtomicI64 = AtomicI64::new(0);
     static DISMISSED_SEQ: AtomicI64 = AtomicI64::new(0);
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
     static APP_STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -212,7 +213,7 @@ mod win_impl {
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
-    unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON) {
+    unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tip: &str) {
         let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
         nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -220,8 +221,14 @@ mod win_impl {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
         nid.hIcon = hicon;
-        copy_wide_into("RustInbox — Báo tin nhắn Fanpage", &mut nid.szTip);
-        Shell_NotifyIconW(NIM_ADD, &nid);
+        copy_wide_into(tip, &mut nid.szTip);
+        // Khi Windows mới khởi động, thanh Taskbar có thể chưa sẵn sàng ngay -> thử lại nhẹ
+        for _ in 0..10 {
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
     }
 
     unsafe fn remove_tray_icon(hwnd: HWND) {
@@ -447,15 +454,18 @@ mod win_impl {
         };
         let checked = SendMessageW(chk_hwnd, BM_GETCHECK, 0, 0) != 0;
         let res = if checked {
-            autostart::install_autostart().map(|_| ())
+            autostart::install_autostart().map(|cmd| {
+                update_status(&format!("Đã bật tự khởi động Windows ({})", cmd));
+            })
         } else {
-            autostart::remove_autostart()
+            autostart::remove_autostart().map(|_| {
+                update_status("Đã tắt tự khởi động cùng Windows");
+            })
         };
         if let Err(e) = res {
             let msg = to_wide(&format!("Không thay đổi được tự khởi động Windows:\n{}", e));
             let title = to_wide("RustInbox");
             MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
-            // Khôi phục trạng thái checkbox thực tế
             let actual = if autostart::is_autostart_enabled() { 1 } else { 0 };
             SendMessageW(chk_hwnd, BM_SETCHECK, actual, 0);
         }
@@ -609,7 +619,26 @@ mod win_impl {
                 PostQuitMessage(0);
                 0
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                let tb_msg = WM_TASKBAR_CREATED.load(Ordering::SeqCst);
+                if tb_msg != 0 && msg == tb_msg {
+                    if let Some(lock) = APP_STATE.get() {
+                        let (hicon, tip) = {
+                            let st = lock.lock().unwrap();
+                            let ic = match st.tray_state {
+                                TrayState::Ok => st.icon_ok,
+                                TrayState::Unread => st.icon_unread,
+                                TrayState::Connecting => st.icon_warn,
+                                TrayState::CookieError => st.icon_err,
+                            };
+                            (ic as HICON, st.tray_tip.clone())
+                        };
+                        add_tray_icon(hwnd, hicon, &tip);
+                    }
+                    return 0;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
     }
 
@@ -662,7 +691,7 @@ mod win_impl {
             let pos_x = ((screen_w - win_w) / 2).max(40);
             let pos_y = ((screen_h - win_h) / 2).max(40);
 
-            let title = to_wide("RustInbox v1.0.1 — Báo tin nhắn Fanpage");
+            let title = to_wide("RustInbox v1.0.2 — Báo tin nhắn Fanpage");
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let hwnd = CreateWindowExW(
                 0,
@@ -869,7 +898,9 @@ mod win_impl {
                 chk_hwnd: chk_hwnd as isize,
             }));
 
-            add_tray_icon(hwnd, hicon);
+            let tb_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+            WM_TASKBAR_CREATED.store(tb_msg, Ordering::SeqCst);
+            add_tray_icon(hwnd, hicon, "RustInbox — Đang kết nối...");
 
             if !start_in_tray {
                 ShowWindow(hwnd, SW_SHOW);
