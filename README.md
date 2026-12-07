@@ -55,3 +55,14 @@ For a custom alert sound, place a WAV file alongside `rustinbox.exe` and set `be
 ### Build from source
 
 Install Rust with the MSVC toolchain on Windows, then run `build.bat` or `cargo build --release` from the repository root. The executable is written to `target/release/rustinbox.exe`. The **Build RustInbox Windows EXE** workflow in [Actions](https://github.com/thuyetabd/RustNotiFB/actions) also runs the tests and packages the Windows x64 build.
+
+
+## Đóng góp / Contributing
+
+Bạn có thể mở [Issue](https://github.com/thuyetabd/RustNotifb/issues) để báo lỗi hoặc đề xuất tính năng. Để góp mã, hãy fork repo, tạo nhánh riêng, chạy `cargo test` trên Windows và gửi pull request vào `main`.
+
+Open an [issue](https://github.com/thuyetabd/RustNotifb/issues) to report a bug or suggest a feature. To contribute code, fork the repository, create a branch, run `cargo test` on Windows, and open a pull request against `main`.
+
+## Giấy phép / License
+
+Mã nguồn được phát hành theo [giấy phép MIT](LICENSE). This project is released under the [MIT License](LICENSE).
