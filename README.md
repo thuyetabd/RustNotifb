@@ -1,42 +1,57 @@
-# RustInbox v0.3 — Báo chuông tin nhắn Fanpage bằng Cookie Facebook (Rust / Windows)
+# RustNotiFB
 
-Ứng dụng Rust chạy nền nhẹ trên Windows: đăng nhập bằng file `cookies.json` xuất từ trình duyệt, kết nối trực tiếp tới WebSocket `/chat` (MQTT LightSpeed) của Meta Business Suite, phát tiếng chuông trên PC và hiển thị thông báo góc màn hình Windows khi có khách nhắn đến Fanpage.
+[Tiếng Việt](#tiếng-việt) · [English](#english) · [Releases](https://github.com/thuyetabd/RustNotiFB/releases)
 
-## 1. Cách tạo file `rustinbox.exe`
+## Tiếng Việt
 
-### Cách A: Biên dịch trực tiếp trên Windows (1 click)
-1. Cài Rust từ [https://rustup.rs](https://rustup.rs) (chọn mặc định MSVC).
-2. Giải nén thư mục `rustinbox` và chạy file `build.bat` (hoặc mở PowerShell gõ `cargo build --release`).
-3. Nhận file `target\release\rustinbox.exe`.
+RustNotiFB là ứng dụng viết bằng Rust, chạy nền trên Windows để theo dõi tin nhắn gửi đến Fanpage Facebook. Khi có tin nhắn mới, ứng dụng phát chuông và hiện thông báo Windows. Bạn có thể bật tự khởi động cùng Windows và dùng tệp WAV riêng làm âm báo.
 
-### Cách B: Không cần cài Rust trên máy (dùng GitHub Actions)
-1. Đưa thư mục `rustinbox` lên một repository riêng tư (Private) trên GitHub.
-2. Vào tab **Actions** -> chạy workflow **Build RustInbox Windows EXE**.
-3. Sau khoảng 2 phút, tải về gói `rustinbox-windows-x64` chứa sẵn `rustinbox.exe`.
+### Tải và thiết lập trên Windows x64
 
-## 2. Cấu hình & Sử dụng
+1. Vào [Releases](https://github.com/thuyetabd/RustNotiFB/releases) và tải gói Windows x64 trong mục **Assets**, rồi giải nén vào một thư mục riêng.
+2. Sao chép `config.example.json` thành `config.json`. Nếu quản lý nhiều Fanpage, điền `page_id` của trang muốn theo dõi. Bạn có thể lấy giá trị này từ tham số `asset_id` trong URL của Meta Business Suite.
+3. Từ phiên đăng nhập Meta Business Suite của bạn, xuất cookie ở dạng JSON và lưu thành `cookies.json` cùng thư mục với `rustinbox.exe`. Giữ tệp cookie trên máy vì tệp chứa thông tin phiên đăng nhập.
+4. Mở `rustinbox.exe`. Nếu cần xem nhật ký kết nối, chạy `run-debug.bat` hoặc dùng lệnh bên dưới.
 
-1. Đặt `rustinbox.exe` vào một thư mục riêng (ví dụ `C:\RustInbox\`).
-2. Đổi tên `config.example.json` thành `config.json`. Điền `page_id` của Fanpage (số `asset_id` trên thanh địa chỉ Meta Business Suite) nếu bạn quản lý nhiều Page.
-3. Trên trình duyệt đang mở `https://business.facebook.com/latest/inbox/all`, dùng tiện ích xuất cookie (như Cookie-Editor) ở định dạng **JSON** và lưu thành `cookies.json` cùng thư mục với `rustinbox.exe`.
-4. Kiểm tra chuông & thông báo Windows trước:
-   ```bat
-   rustinbox.exe --test-bell
-   ```
-5. Chạy theo dõi trực tiếp (hiện log để kiểm tra kết nối):
-   ```bat
-   rustinbox.exe --debug
-   ```
-6. Khi đã ổn định, bật tự khởi động chạy ẩn cùng Windows:
-   ```bat
-   rustinbox.exe --install-autostart
-   ```
-   (Gỡ tự khởi động bằng `rustinbox.exe --remove-autostart`.)
+### Lệnh và tùy chỉnh
 
-## 3. Tùy chỉnh âm thanh & Kiểm tra khung Hex
+| Lệnh | Tác dụng |
+| --- | --- |
+| `rustinbox.exe --test-bell` | Thử chuông và thông báo Windows |
+| `rustinbox.exe --debug` | Xem nhật ký kết nối |
+| `rustinbox.exe --install-autostart` | Bật chạy nền khi đăng nhập Windows |
+| `rustinbox.exe --remove-autostart` | Tắt tự khởi động |
+| `rustinbox.exe --replay-hex frame.hex` | Kiểm tra ngoại tuyến một khung dữ liệu hex |
 
-- **Chuông tùy chỉnh:** đặt file âm thanh `.wav` vào cùng thư mục và điền tên file vào `"bell_wav_path"` trong `config.json` (ví dụ `"bell.wav"`). Nếu để `null`, ứng dụng phát tiếng chuông 2 nốt tích hợp sẵn.
-- **Kiểm tra ngoại tuyến bằng khung hex từ DevTools:** lưu chuỗi hex bắt đầu bằng `33 CC 14 ...` vào file `frame.hex` rồi chạy:
-  ```bat
-  rustinbox.exe --replay-hex frame.hex
-  ```
+Để dùng âm báo riêng, đặt tệp WAV cạnh `rustinbox.exe` và điền tên tệp vào `bell_wav_path` trong `config.json`. Đặt giá trị thành `null` để dùng âm báo tích hợp.
+
+### Biên dịch từ mã nguồn
+
+Cài Rust với toolchain MSVC trên Windows, rồi chạy `build.bat` hoặc `cargo build --release` ở thư mục gốc. Tệp chạy nằm tại `target/release/rustinbox.exe`. Workflow **Build RustInbox Windows EXE** trong tab [Actions](https://github.com/thuyetabd/RustNotiFB/actions) cũng chạy kiểm thử và đóng gói bản Windows x64.
+
+## English
+
+RustNotiFB is a Windows background app written in Rust that monitors incoming messages to your Facebook Page. It plays a sound and shows a Windows notification when a new message arrives. You can start it automatically with Windows and use your own WAV file as the alert sound.
+
+### Download and set up on Windows x64
+
+1. Open [Releases](https://github.com/thuyetabd/RustNotiFB/releases), download the Windows x64 package under **Assets**, and extract it to its own folder.
+2. Copy `config.example.json` to `config.json`. If you manage multiple Pages, set `page_id` for the Page you want to monitor. You can find the ID in the `asset_id` parameter of the Meta Business Suite URL.
+3. Export cookies as JSON from your signed-in Meta Business Suite session and save them as `cookies.json` alongside `rustinbox.exe`. Keep the cookie file on your computer because it contains session credentials.
+4. Open `rustinbox.exe`. To view connection logs, run `run-debug.bat` or use the command below.
+
+### Commands and customization
+
+| Command | What it does |
+| --- | --- |
+| `rustinbox.exe --test-bell` | Tests the sound and Windows notification |
+| `rustinbox.exe --debug` | Shows connection logs |
+| `rustinbox.exe --install-autostart` | Starts the app in the background when you sign in to Windows |
+| `rustinbox.exe --remove-autostart` | Disables automatic startup |
+| `rustinbox.exe --replay-hex frame.hex` | Tests a hex-encoded data frame offline |
+
+For a custom alert sound, place a WAV file alongside `rustinbox.exe` and set `bell_wav_path` in `config.json` to its filename. Set it to `null` to use the built-in sound.
+
+### Build from source
+
+Install Rust with the MSVC toolchain on Windows, then run `build.bat` or `cargo build --release` from the repository root. The executable is written to `target/release/rustinbox.exe`. The **Build RustInbox Windows EXE** workflow in [Actions](https://github.com/thuyetabd/RustNotiFB/actions) also runs the tests and packages the Windows x64 build.
