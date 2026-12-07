@@ -1,0 +1,24 @@
+[
+  {
+    "name": "c_user",
+    "value": "THAY_BANG_C_USER_CUA_BAN",
+    "domain": ".facebook.com",
+    "path": "/",
+    "secure": true,
+    "httpOnly": false,
+    "sameSite": "no_restriction",
+    "hostOnly": false,
+    "session": false
+  },
+  {
+    "name": "xs",
+    "value": "THAY_BANG_XS_CUA_BAN",
+    "domain": ".facebook.com",
+    "path": "/",
+    "secure": true,
+    "httpOnly": true,
+    "sameSite": "no_restriction",
+    "hostOnly": false,
+    "session": false
+  }
+]

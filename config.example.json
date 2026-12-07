@@ -1,0 +1,11 @@
+{
+  "cookies_path": "cookies.json",
+  "page_id": null,
+  "bell_wav_path": null,
+  "bell_repeats": 1,
+  "show_toast": true,
+  "ignore_sender_ids": [],
+  "reconnect_base_secs": 5,
+  "ping_interval_secs": 25,
+  "debug_frames": false
+}
