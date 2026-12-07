@@ -132,7 +132,7 @@ pub async fn run_forever_with_reload(
             }
         };
 
-        gui::set_detected_page_id(bootstrap.page_id.clone());
+        gui::set_detected_page_id(bootstrap.page_id.clone(), bootstrap.business_id.clone());
         log_line(&format!(
             "Xác thực OK | user={} | page={} | region={} | app_id={} | ls_sv={}",
             bootstrap.user_id,
@@ -629,6 +629,7 @@ pub fn handle_incoming_message(
         msg.message_id.as_deref().unwrap_or("?"),
         msg.text
     ));
+    gui::set_last_thread_id(msg.thread_id.clone());
     gui::set_tray_state(
         TrayState::Unread,
         &format!("RustInbox — CÓ TIN CHƯA ĐỌC: {}", truncate_chars(&msg.text, 60)),

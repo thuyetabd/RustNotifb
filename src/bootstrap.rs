@@ -21,6 +21,7 @@ pub struct SessionBootstrap {
     pub app_id: u64,
     pub user_id: String,
     pub page_id: Option<String>,
+    pub business_id: Option<String>,
     pub ig_account_id: Option<String>,
     pub fb_dtsg: Option<String>,
     pub ls_version: String,
@@ -175,6 +176,9 @@ pub async fn fetch_business_suite_bootstrap(
                 .replace("\\u0025", "%")
         });
 
+    let business_id = extract_first(&body, r#""business_id":"(\d+)""#)
+        .or_else(|| extract_first(&body, r#""businessID":"(\d+)""#));
+
     let ig_account_id = extract_first(&body, r#""INSTAGRAM_ACCOUNT_V2":"(\d+)""#)
         .or_else(|| extract_first(&body, r#""igAssetID":"(\d+)""#));
 
@@ -195,6 +199,7 @@ pub async fn fetch_business_suite_bootstrap(
         app_id,
         user_id: cookies.active_actor_id().to_string(),
         page_id: detected_page_id,
+        business_id,
         ig_account_id,
         fb_dtsg,
         ls_version,

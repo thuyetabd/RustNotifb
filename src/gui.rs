@@ -34,7 +34,7 @@ mod win_impl {
         ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, ICONINFO, IDC_ARROW, MB_ICONERROR,
         MB_ICONINFORMATION, MB_OK, MF_SEPARATOR, MF_STRING, MSG, SIZE_MINIMIZED, SM_CXSCREEN,
         SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
-        WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+        WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
         WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
         WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
     };
@@ -78,6 +78,8 @@ mod win_impl {
         reload_tx: watch::Sender<u64>,
         status_text: String,
         detected_page_id: Option<String>,
+        detected_business_id: Option<String>,
+        last_thread_id: Option<String>,
         pending_notif: Option<(String, String)>,
         icon_ok: isize,
         icon_unread: isize,
@@ -266,10 +268,23 @@ mod win_impl {
         }
     }
 
-    pub fn set_detected_page_id(page_id: Option<String>) {
+    pub fn set_detected_page_id(page_id: Option<String>, business_id: Option<String>) {
         if let Some(lock) = APP_STATE.get() {
             if let Ok(mut st) = lock.lock() {
                 st.detected_page_id = page_id;
+                st.detected_business_id = business_id;
+            }
+        }
+    }
+
+    pub fn set_last_thread_id(thread_id: Option<String>) {
+        if let Some(tid) = thread_id {
+            if !tid.trim().is_empty() {
+                if let Some(lock) = APP_STATE.get() {
+                    if let Ok(mut st) = lock.lock() {
+                        st.last_thread_id = Some(tid);
+                    }
+                }
             }
         }
     }
@@ -399,7 +414,7 @@ mod win_impl {
                 set_tray_state(
                     TrayState::Unread,
                     &format!(
-                        "RustInbox — Có {} hội thoại chưa đọc (nhấp icon để đánh dấu đã đọc)",
+                        "RustInbox — Có {} hội thoại chưa đọc (nhấp icon để mở Business Suite)",
                         unread_count
                     ),
                 );
@@ -440,11 +455,22 @@ mod win_impl {
     }
 
     unsafe fn handle_open_web() {
-        let page_id = APP_STATE
+        let (page_id, business_id, thread_id) = APP_STATE
             .get()
             .and_then(|l| l.lock().ok())
-            .and_then(|st| st.detected_page_id.clone());
-        open_business_suite(page_id.as_deref());
+            .map(|st| {
+                (
+                    st.detected_page_id.clone(),
+                    st.detected_business_id.clone(),
+                    st.last_thread_id.clone(),
+                )
+            })
+            .unwrap_or((None, None, None));
+        open_business_suite(
+            page_id.as_deref(),
+            business_id.as_deref(),
+            thread_id.as_deref(),
+        );
     }
 
     unsafe fn handle_toggle_autostart(hwnd: HWND) {
@@ -560,15 +586,18 @@ mod win_impl {
                             .get()
                             .and_then(|l| l.lock().ok())
                             .map(|st| st.tray_state);
-                        match cur_state {
-                            Some(TrayState::Unread) => clear_unread_badge(),
-                            Some(TrayState::CookieError) => show_window_front(hwnd),
-                            _ => {}
+                        if cur_state == Some(TrayState::CookieError) {
+                            show_window_front(hwnd);
+                        } else {
+                            clear_unread_badge();
+                            handle_open_web();
                         }
                     }
-                    WM_LBUTTONDBLCLK => show_window_front(hwnd),
                     WM_RBUTTONUP => show_tray_menu(hwnd),
-                    NIN_BALLOONUSERCLICK => handle_open_web(),
+                    NIN_BALLOONUSERCLICK => {
+                        clear_unread_badge();
+                        handle_open_web();
+                    }
                     _ => {}
                 }
                 0
@@ -691,7 +720,7 @@ mod win_impl {
             let pos_x = ((screen_w - win_w) / 2).max(40);
             let pos_y = ((screen_h - win_h) / 2).max(40);
 
-            let title = to_wide("RustInbox v1.0.2 — Báo tin nhắn Fanpage");
+            let title = to_wide("RustInbox — Báo tin nhắn Fanpage");
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let hwnd = CreateWindowExW(
                 0,
@@ -886,6 +915,8 @@ mod win_impl {
                 reload_tx,
                 status_text: "Đang khởi động...".to_string(),
                 detected_page_id: cfg.page_id.clone(),
+                detected_business_id: None,
+                last_thread_id: None,
                 pending_notif: None,
                 icon_ok: icon_ok as isize,
                 icon_unread: icon_unread as isize,
@@ -919,8 +950,8 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    run_gui, set_detected_page_id, set_tray_state, show_tray_notification, sync_unread_state,
-    update_status, TrayState,
+    run_gui, set_detected_page_id, set_last_thread_id, set_tray_state, show_tray_notification,
+    sync_unread_state, update_status, TrayState,
 };
 
 #[cfg(not(windows))]
@@ -936,7 +967,10 @@ pub enum TrayState {
 pub fn update_status(_text: &str) {}
 
 #[cfg(not(windows))]
-pub fn set_detected_page_id(_page_id: Option<String>) {}
+pub fn set_detected_page_id(_page_id: Option<String>, _business_id: Option<String>) {}
+
+#[cfg(not(windows))]
+pub fn set_last_thread_id(_thread_id: Option<String>) {}
 
 #[cfg(not(windows))]
 pub fn set_tray_state(_state: TrayState, _tip: &str) {}
