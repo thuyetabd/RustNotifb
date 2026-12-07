@@ -9,7 +9,7 @@ mod win_impl {
     use std::fs;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use tokio::sync::watch;
     use windows_sys::Win32::Foundation::{
@@ -42,6 +42,15 @@ mod win_impl {
     const WM_APP_TRAY: u32 = WM_APP + 1;
     const WM_APP_STATUS: u32 = WM_APP + 2;
     const WM_APP_NOTIFY: u32 = WM_APP + 3;
+    const WM_APP_ICON_STATE: u32 = WM_APP + 4;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TrayState {
+        Connecting,
+        Ok,
+        Unread,
+        CookieError,
+    }
 
     const ID_STATUS_LABEL: usize = 1001;
     const ID_COOKIE_EDIT: usize = 1002;
@@ -54,7 +63,8 @@ mod win_impl {
     const MENU_OPEN_UI: usize = 2001;
     const MENU_OPEN_WEB: usize = 2002;
     const MENU_TEST_SOUND: usize = 2003;
-    const MENU_EXIT: usize = 2004;
+    const MENU_MARK_READ: usize = 2004;
+    const MENU_EXIT: usize = 2005;
 
     const BM_GETCHECK: u32 = 0x00F0;
     const BM_SETCHECK: u32 = 0x00F1;
@@ -69,13 +79,20 @@ mod win_impl {
         status_text: String,
         detected_page_id: Option<String>,
         pending_notif: Option<(String, String)>,
-        tray_icon: isize,
+        icon_ok: isize,
+        icon_unread: isize,
+        icon_warn: isize,
+        icon_err: isize,
+        tray_state: TrayState,
+        tray_tip: String,
         status_hwnd: isize,
         edit_hwnd: isize,
         chk_hwnd: isize,
     }
 
     static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+    static CURRENT_SEQ: AtomicI64 = AtomicI64::new(0);
+    static DISMISSED_SEQ: AtomicI64 = AtomicI64::new(0);
     static APP_STATE: OnceLock<Mutex<AppState>> = OnceLock::new();
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -92,12 +109,21 @@ mod win_impl {
         }
     }
 
-    /// Tạo icon 32x32 gọn nhẹ trong RAM (hình tròn xanh dương + biểu tượng chuông/mõ trắng)
-    unsafe fn create_app_icon() -> HICON {
+    /// Tạo icon 32x32 gọn nhẹ trong RAM theo trạng thái:
+    /// - Ok: xanh dương (#1877F2) + chuông trắng
+    /// - Connecting: vàng cam (#F59E0B) + chuông trắng
+    /// - CookieError: đỏ đậm (#DC2626) + dấu chấm than (!) trắng rõ ràng
+    unsafe fn create_state_icon(state: TrayState) -> HICON {
         const W: i32 = 32;
         const H: i32 = 32;
         let mut pixels = vec![0u8; (W * H * 4) as usize];
         let mut mask = vec![0u8; ((W * H) / 8) as usize];
+
+        let (bg_b, bg_g, bg_r): (u8, u8, u8) = match state {
+            TrayState::Ok | TrayState::Unread => (242, 119, 24), // #1877F2 (xanh dương Meta)
+            TrayState::Connecting => (11, 158, 245),             // #F59E0B (vàng cam)
+            TrayState::CookieError => (38, 38, 220),             // #DC2626 (đỏ cảnh báo)
+        };
 
         for y in 0..H {
             for x in 0..W {
@@ -106,26 +132,53 @@ mod win_impl {
                 let dist = (dx * dx + dy * dy).sqrt();
                 let idx = ((y * W + x) * 4) as usize;
 
-                if dist <= 14.5 {
-                    // Biểu tượng mõ/chuông trắng ở giữa
-                    let in_bell_body = (dx * dx / 36.0 + (dy + 1.0) * (dy + 1.0) / 42.0) <= 1.0;
-                    let in_bell_base = dy >= 4.0 && dy <= 7.0 && dx.abs() <= 7.5;
-                    let in_clapper = (dx * dx + (dy - 9.0) * (dy - 9.0)) <= 5.0;
-                    if in_bell_body || in_bell_base || in_clapper {
-                        // Trắng (BGRA)
+                // Chấm đỏ báo tin chưa đọc ở góc trên-phải (tâm x=24.5, y=7.5)
+                let badge_dx = x as f32 - 24.5;
+                let badge_dy = y as f32 - 7.5;
+                let badge_dist = (badge_dx * badge_dx + badge_dy * badge_dy).sqrt();
+
+                if state == TrayState::Unread && badge_dist <= 6.8 {
+                    if badge_dist <= 5.2 {
+                        // Chấm đỏ tươi (#EF4444 -> BGRA)
+                        pixels[idx] = 68;
+                        pixels[idx + 1] = 68;
+                        pixels[idx + 2] = 239;
+                        pixels[idx + 3] = 255;
+                    } else {
+                        // Viền trắng nổi bật quanh chấm đỏ
+                        pixels[idx] = 255;
+                        pixels[idx + 1] = 255;
+                        pixels[idx + 2] = 255;
+                        pixels[idx + 3] = 255;
+                    }
+                } else if dist <= 14.5 {
+                    let is_white = match state {
+                        TrayState::CookieError => {
+                            let bar = dx.abs() <= 2.3 && dy >= -9.0 && dy <= 2.5;
+                            let dot = (dx * dx + (dy - 7.5) * (dy - 7.5)) <= 6.2;
+                            bar || dot
+                        }
+                        _ => {
+                            let in_bell_body =
+                                (dx * dx / 36.0 + (dy + 1.0) * (dy + 1.0) / 42.0) <= 1.0;
+                            let in_bell_base = dy >= 4.0 && dy <= 7.0 && dx.abs() <= 7.5;
+                            let in_clapper = (dx * dx + (dy - 9.0) * (dy - 9.0)) <= 5.0;
+                            in_bell_body || in_bell_base || in_clapper
+                        }
+                    };
+
+                    if is_white {
                         pixels[idx] = 255;
                         pixels[idx + 1] = 255;
                         pixels[idx + 2] = 255;
                         pixels[idx + 3] = 255;
                     } else {
-                        // Xanh dương Meta (#1877F2 -> BGRA)
-                        pixels[idx] = 242;
-                        pixels[idx + 1] = 119;
-                        pixels[idx + 2] = 24;
+                        pixels[idx] = bg_b;
+                        pixels[idx + 1] = bg_g;
+                        pixels[idx + 2] = bg_r;
                         pixels[idx + 3] = 255;
                     }
                 } else {
-                    // Trong suốt ngoài hình tròn
                     let bit_index = (y * W + x) as usize;
                     mask[bit_index / 8] |= 1 << (7 - (bit_index % 8));
                 }
@@ -146,6 +199,17 @@ mod win_impl {
         DeleteObject(hbm_color as _);
         DeleteObject(hbm_mask as _);
         hicon
+    }
+
+    unsafe fn update_tray_icon_and_tip(hwnd: HWND, hicon: HICON, tip: &str) {
+        let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+        nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_UID;
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        nid.hIcon = hicon;
+        copy_wide_into(tip, &mut nid.szTip);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
     unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON) {
@@ -199,6 +263,21 @@ mod win_impl {
         if let Some(lock) = APP_STATE.get() {
             if let Ok(mut st) = lock.lock() {
                 st.detected_page_id = page_id;
+            }
+        }
+    }
+
+    pub fn set_tray_state(state: TrayState, tip: &str) {
+        if let Some(lock) = APP_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                st.tray_state = state;
+                st.tray_tip = tip.to_string();
+            }
+        }
+        let raw_hwnd = MAIN_HWND.load(Ordering::SeqCst);
+        if raw_hwnd != 0 {
+            unsafe {
+                PostMessageW(raw_hwnd as HWND, WM_APP_ICON_STATE, 0, 0);
             }
         }
     }
@@ -297,6 +376,62 @@ mod win_impl {
         });
     }
 
+    pub fn sync_unread_state(unread_count: usize, seq_id: i64, page_label: &str) {
+        if seq_id > 0 {
+            CURRENT_SEQ.store(seq_id, Ordering::SeqCst);
+        }
+        if unread_count == 0 {
+            DISMISSED_SEQ.store(0, Ordering::SeqCst);
+            set_tray_state(
+                TrayState::Ok,
+                &format!("RustInbox — Đang theo dõi Page {} (đã đọc hết)", page_label),
+            );
+        } else {
+            let dismissed = DISMISSED_SEQ.load(Ordering::SeqCst);
+            if seq_id == 0 || seq_id > dismissed {
+                set_tray_state(
+                    TrayState::Unread,
+                    &format!(
+                        "RustInbox — Có {} hội thoại chưa đọc (nhấp icon để đánh dấu đã đọc)",
+                        unread_count
+                    ),
+                );
+            }
+        }
+    }
+
+    unsafe fn clear_unread_badge() {
+        let cur = CURRENT_SEQ.load(Ordering::SeqCst);
+        if cur > 0 {
+            DISMISSED_SEQ.store(cur, Ordering::SeqCst);
+        }
+        let changed = if let Some(lock) = APP_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                if st.tray_state == TrayState::Unread {
+                    st.tray_state = TrayState::Ok;
+                    let tip = match st.detected_page_id.as_deref() {
+                        Some(pid) => format!("RustInbox — Đang theo dõi Page {}", pid),
+                        None => "RustInbox — Đang chạy ngầm".to_string(),
+                    };
+                    st.tray_tip = tip;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            let raw_hwnd = MAIN_HWND.load(Ordering::SeqCst);
+            if raw_hwnd != 0 {
+                PostMessageW(raw_hwnd as HWND, WM_APP_ICON_STATE, 0, 0);
+            }
+        }
+    }
+
     unsafe fn handle_open_web() {
         let page_id = APP_STATE
             .get()
@@ -334,6 +469,7 @@ mod win_impl {
         AppendMenuW(hmenu, MF_STRING, MENU_OPEN_UI, to_wide("Mở giao diện RustInbox").as_ptr());
         AppendMenuW(hmenu, MF_STRING, MENU_OPEN_WEB, to_wide("Mở Meta Business Suite").as_ptr());
         AppendMenuW(hmenu, MF_STRING, MENU_TEST_SOUND, to_wide("Thử tiếng mõ & thông báo").as_ptr());
+        AppendMenuW(hmenu, MF_STRING, MENU_MARK_READ, to_wide("Đánh dấu đã đọc (xóa chấm đỏ)").as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, core::ptr::null());
         AppendMenuW(hmenu, MF_STRING, MENU_EXIT, to_wide("Thoát RustInbox").as_ptr());
 
@@ -376,7 +512,13 @@ mod win_impl {
                 if let Some(lock) = APP_STATE.get() {
                     let (hicon, notif) = {
                         let mut st = lock.lock().unwrap();
-                        (st.tray_icon as HICON, st.pending_notif.take())
+                        let ic = match st.tray_state {
+                            TrayState::Ok => st.icon_ok,
+                            TrayState::Unread => st.icon_unread,
+                            TrayState::Connecting => st.icon_warn,
+                            TrayState::CookieError => st.icon_err,
+                        };
+                        (ic as HICON, st.pending_notif.take())
                     };
                     if let Some((title, body)) = notif {
                         push_tray_balloon(hwnd, hicon, &title, &body);
@@ -384,10 +526,37 @@ mod win_impl {
                 }
                 0
             }
+            WM_APP_ICON_STATE => {
+                if let Some(lock) = APP_STATE.get() {
+                    let (hicon, tip) = {
+                        let st = lock.lock().unwrap();
+                        let ic = match st.tray_state {
+                            TrayState::Ok => st.icon_ok,
+                            TrayState::Unread => st.icon_unread,
+                            TrayState::Connecting => st.icon_warn,
+                            TrayState::CookieError => st.icon_err,
+                        };
+                        (ic as HICON, st.tray_tip.clone())
+                    };
+                    update_tray_icon_and_tip(hwnd, hicon, &tip);
+                }
+                0
+            }
             WM_APP_TRAY => {
                 let event = (lparam as u32) & 0xFFFF;
                 match event {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_window_front(hwnd),
+                    WM_LBUTTONUP => {
+                        let cur_state = APP_STATE
+                            .get()
+                            .and_then(|l| l.lock().ok())
+                            .map(|st| st.tray_state);
+                        match cur_state {
+                            Some(TrayState::Unread) => clear_unread_badge(),
+                            Some(TrayState::CookieError) => show_window_front(hwnd),
+                            _ => {}
+                        }
+                    }
+                    WM_LBUTTONDBLCLK => show_window_front(hwnd),
                     WM_RBUTTONUP => show_tray_menu(hwnd),
                     NIN_BALLOONUSERCLICK => handle_open_web(),
                     _ => {}
@@ -406,6 +575,7 @@ mod win_impl {
                     }
                     MENU_OPEN_UI => show_window_front(hwnd),
                     MENU_TEST_SOUND => handle_test_sound(),
+                    MENU_MARK_READ => clear_unread_badge(),
                     MENU_EXIT => {
                         remove_tray_icon(hwnd);
                         DestroyWindow(hwnd);
@@ -429,9 +599,11 @@ mod win_impl {
             WM_DESTROY => {
                 remove_tray_icon(hwnd);
                 if let Some(lock) = APP_STATE.get() {
-                    let hicon = lock.lock().unwrap().tray_icon as HICON;
-                    if !hicon.is_null() {
-                        DestroyIcon(hicon);
+                    let st = lock.lock().unwrap();
+                    for ic in [st.icon_ok, st.icon_unread, st.icon_warn, st.icon_err] {
+                        if ic != 0 {
+                            DestroyIcon(ic as HICON);
+                        }
                     }
                 }
                 PostQuitMessage(0);
@@ -463,7 +635,11 @@ mod win_impl {
             }
 
             let hinstance = GetModuleHandleW(core::ptr::null());
-            let hicon = create_app_icon();
+            let icon_ok = create_state_icon(TrayState::Ok);
+            let icon_unread = create_state_icon(TrayState::Unread);
+            let icon_warn = create_state_icon(TrayState::Connecting);
+            let icon_err = create_state_icon(TrayState::CookieError);
+            let hicon = icon_warn;
 
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -486,7 +662,7 @@ mod win_impl {
             let pos_x = ((screen_w - win_w) / 2).max(40);
             let pos_y = ((screen_h - win_h) / 2).max(40);
 
-            let title = to_wide("RustInbox v0.4 — Báo tin nhắn Fanpage");
+            let title = to_wide("RustInbox v1.0.1 — Báo tin nhắn Fanpage");
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let hwnd = CreateWindowExW(
                 0,
@@ -682,7 +858,12 @@ mod win_impl {
                 status_text: "Đang khởi động...".to_string(),
                 detected_page_id: cfg.page_id.clone(),
                 pending_notif: None,
-                tray_icon: hicon as isize,
+                icon_ok: icon_ok as isize,
+                icon_unread: icon_unread as isize,
+                icon_warn: icon_warn as isize,
+                icon_err: icon_err as isize,
+                tray_state: TrayState::Connecting,
+                tray_tip: "RustInbox — Đang kết nối...".to_string(),
                 status_hwnd: status_hwnd as isize,
                 edit_hwnd: edit_hwnd as isize,
                 chk_hwnd: chk_hwnd as isize,
@@ -706,13 +887,31 @@ mod win_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{run_gui, set_detected_page_id, show_tray_notification, update_status};
+pub use win_impl::{
+    run_gui, set_detected_page_id, set_tray_state, show_tray_notification, sync_unread_state,
+    update_status, TrayState,
+};
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayState {
+    Connecting,
+    Ok,
+    Unread,
+    CookieError,
+}
 
 #[cfg(not(windows))]
 pub fn update_status(_text: &str) {}
 
 #[cfg(not(windows))]
 pub fn set_detected_page_id(_page_id: Option<String>) {}
+
+#[cfg(not(windows))]
+pub fn set_tray_state(_state: TrayState, _tip: &str) {}
+
+#[cfg(not(windows))]
+pub fn sync_unread_state(_unread_count: usize, _seq_id: i64, _page_label: &str) {}
 
 #[cfg(not(windows))]
 #[allow(dead_code)]

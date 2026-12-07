@@ -370,6 +370,86 @@ fn find_sync_v4(node: &Value, db_out: &mut Option<u64>, seq_out: &mut Option<i64
     }
 }
 
+
+/// Đếm số hội thoại chưa đọc thực tế từ các lệnh `deleteThenInsertThread` trong snapshot hộp thư.
+/// Theo cấu trúc LightSpeed (`LSDeleteThenInsertThread`):
+/// - args[0] = LastActivityTimestampMs
+/// - args[1] = LastReadWatermarkTimestampMs
+/// Hội thoại chưa đọc khi `LastActivityTimestampMs > LastReadWatermarkTimestampMs`.
+pub fn count_unread_threads(raw: &[u8]) -> Option<usize> {
+    let text_str = std::str::from_utf8(raw).ok()?.trim();
+    let json_start = &text_str[text_str.find('{')?..];
+    let outer: OuterLsResp = serde_json::from_str(json_start).ok()?;
+
+    if !outer.sp.is_empty() && !outer.sp.iter().any(|op| op == "deleteThenInsertThread") {
+        return None;
+    }
+
+    let inner_val: Value = match outer.payload {
+        Some(Value::String(s)) => serde_json::from_str(&s).ok()?,
+        Some(v @ Value::Object(_)) => v,
+        _ => return None,
+    };
+
+    let mut total_threads = 0usize;
+    let mut unread_threads = 0usize;
+    collect_unread_from_threads(&inner_val, &mut total_threads, &mut unread_threads);
+
+    if total_threads > 0 {
+        Some(unread_threads)
+    } else {
+        None
+    }
+}
+
+fn parse_ls_i64(val: &Value) -> Option<i64> {
+    match val {
+        Value::Array(pair) if pair.len() == 2 && pair[0].as_i64() == Some(19) => {
+            pair[1]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| pair[1].as_i64())
+        }
+        Value::Number(num) => num.as_i64(),
+        _ => None,
+    }
+}
+
+fn collect_unread_from_threads(node: &Value, total: &mut usize, unread: &mut usize) {
+    if let Value::Array(arr) = node {
+        if arr.len() >= 4 && arr[1].as_str() == Some("deleteThenInsertThread") {
+            let args = &arr[2..];
+            // Chỉ tính các hội thoại thuộc inbox (bỏ qua archived/spam nếu có gắn nhãn)
+            let is_ignored_folder = args.iter().any(|v| {
+                matches!(
+                    v.as_str(),
+                    Some("archived") | Some("spam") | Some("other")
+                )
+            });
+            if !is_ignored_folder {
+                if let (Some(last_activity), Some(last_read)) =
+                    (parse_ls_i64(&args[0]), parse_ls_i64(&args[1]))
+                {
+                    if last_activity > 1_600_000_000_000 {
+                        *total += 1;
+                        if last_activity > last_read {
+                            *unread += 1;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for item in arr {
+            collect_unread_from_threads(item, total, unread);
+        }
+    } else if let Value::Object(map) = node {
+        for v in map.values() {
+            collect_unread_from_threads(v, total, unread);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,12 +1,12 @@
 use crate::bootstrap::{fetch_business_suite_bootstrap, DEFAULT_USER_AGENT};
 use crate::config::AppConfig;
 use crate::cookies::CookieBundle;
-use crate::lightspeed::{build_ls_app_settings, build_ls_database_sync_request, inspect_ls_resp, parse_ls_resp_with_mode, IncomingMessage};
+use crate::lightspeed::{build_ls_app_settings, build_ls_database_sync_request, count_unread_threads, inspect_ls_resp, parse_ls_resp_with_mode, IncomingMessage};
 use crate::mqtt::{
     build_connect_packet, build_connect_username_zlib, build_pingreq_packet, build_puback_packet,
     build_publish_packet, build_subscribe_packet, parse_packet, MqttPacket,
 };
-use crate::gui;
+use crate::gui::{self, TrayState};
 use crate::notify::show_windows_toast;
 use crate::sound::ring_bell;
 use anyhow::{anyhow, Context, Result};
@@ -69,7 +69,8 @@ pub async fn run_forever_with_reload(
             Err(e) => {
                 let msg = format!("Chưa có cookie hợp lệ ({}). Hãy dán Cookie JSON vào giao diện.", e);
                 log_line(&msg);
-                gui::update_status("Chưa có cookie hợp lệ — hãy dán Cookie JSON và bấm Lưu");
+                gui::set_tray_state(TrayState::CookieError, "RustInbox — LỖI COOKIE! Nhấp để cập nhật");
+                gui::update_status("Lỗi cookie — hãy dán Cookie JSON mới và bấm Lưu");
                 if reload_rx.changed().await.is_err() {
                     return;
                 }
@@ -79,6 +80,7 @@ pub async fn run_forever_with_reload(
         };
 
         log_line(&format!("Đã nạp {} cookie (c_user={}).", cookies.count, cookies.c_user));
+        gui::set_tray_state(TrayState::Connecting, "RustInbox — Đang kiểm tra cookie...");
         gui::update_status("Đang kiểm tra phiên cookie trên Meta Business Suite...");
         log_line("Đang kiểm tra phiên cookie trên Meta Business Suite...");
 
@@ -88,14 +90,35 @@ pub async fn run_forever_with_reload(
                 b
             }
             Err(e) => {
-                log_line(&format!("Lỗi xác thực phiên: {:#}", e));
-                gui::update_status(&format!("Lỗi cookie — thử lại sau {}s", backoff));
-                if cfg.show_toast {
-                    let _ = show_windows_toast(
-                        "RustInbox — Lỗi cookie Facebook",
-                        "Cookie đã hết hạn hoặc cần đăng nhập lại.",
+                let err_str = format!("{:#}", e);
+                log_line(&format!("Lỗi xác thực phiên: {}", err_str));
+                let is_cookie_dead = err_str.contains("hết hạn")
+                    || err_str.contains("xác minh")
+                    || err_str.contains("login")
+                    || err_str.contains("checkpoint");
+
+                if is_cookie_dead {
+                    gui::set_tray_state(
+                        TrayState::CookieError,
+                        "RustInbox — COOKIE HỎNG/HẾT HẠN! Nhấp để dán lại",
                     );
+                    gui::update_status("COOKIE HỎNG/HẾT HẠN — Đã tạm dừng, hãy dán Cookie JSON mới");
+                    if cfg.show_toast {
+                        let _ = show_windows_toast(
+                            "RustInbox — Cookie Facebook bị hỏng/hết hạn",
+                            "Đã tạm dừng để bảo vệ tài khoản. Nhấp biểu tượng đỏ dưới khay để dán cookie mới.",
+                        );
+                    }
+                    // Dừng hẳn không spam Facebook cho tới khi người dùng dán cookie mới
+                    if reload_rx.changed().await.is_err() {
+                        return;
+                    }
+                    backoff = cfg.reconnect_base_secs.max(3);
+                    continue;
                 }
+
+                gui::set_tray_state(TrayState::Connecting, "RustInbox — Lỗi mạng, đang thử lại...");
+                gui::update_status(&format!("Lỗi kết nối mạng — thử lại sau {}s", backoff));
                 tokio::select! {
                     _ = time::sleep(Duration::from_secs(backoff)) => {}
                     res = reload_rx.changed() => {
@@ -155,6 +178,7 @@ pub async fn run_forever_with_reload(
                 Ok(()) => log_line("Kết nối WebSocket đã đóng. Đang chuẩn bị kết nối lại..."),
                 Err(e) => log_line(&format!("Ngắt kết nối WebSocket: {:#}", e)),
             }
+            gui::set_tray_state(TrayState::Connecting, "RustInbox — Mất kết nối, đang nối lại...");
             gui::update_status(&format!("Mất kết nối — tự nối lại sau {}s...", backoff));
             tokio::select! {
                 _ = time::sleep(Duration::from_secs(backoff)) => {}
@@ -235,7 +259,7 @@ async fn run_ws_session(
     let mut ping_interval = time::interval(Duration::from_secs(cfg.ping_interval_secs.clamp(8, 12)));
     ping_interval.tick().await; // bỏ tick đầu tiên
 
-    let mut sync_interval = time::interval(Duration::from_secs(10));
+    let mut sync_interval = time::interval(Duration::from_secs(20));
     sync_interval.tick().await; // bỏ tick đầu tiên
 
     let mut next_packet_id: u16 = 1;
@@ -244,7 +268,7 @@ async fn run_ws_session(
     let mut baseline_ready = false;
     let mut last_seq_id: Option<i64> = None;
     let mut max_seen_ts_ms: i64 = 0;
-    let mut pending_typing_sync = false;
+    let mut typing_sync_at: Option<time::Instant> = None;
     let page_sync_params = bootstrap
         .page_id
         .as_deref()
@@ -279,7 +303,32 @@ async fn run_ws_session(
                 );
                 next_packet_id = next_packet_id.wrapping_add(1).max(1);
                 write.send(Message::Binary(sync_pkt)).await?;
-                pending_typing_sync = false;
+            }
+            _ = async {
+                if let Some(deadline) = typing_sync_at {
+                    time::sleep_until(deadline).await;
+                }
+            }, if typing_sync_at.is_some() && connected_ready && baseline_ready => {
+                typing_sync_at = None;
+                let epoch_id = current_epoch_id();
+                let sync_payload = build_ls_database_sync_request(
+                    bootstrap.app_id,
+                    205,
+                    next_ls_req_id,
+                    epoch_id,
+                    &bootstrap.ls_version,
+                    None,
+                    page_sync_params.as_deref(),
+                );
+                next_ls_req_id += 1;
+                let sync_pkt = build_publish_packet(
+                    "/ls_req",
+                    &sync_payload,
+                    1,
+                    Some(next_packet_id),
+                );
+                next_packet_id = next_packet_id.wrapping_add(1).max(1);
+                write.send(Message::Binary(sync_pkt)).await?;
             }
             maybe_msg = read.next() => {
                 let msg = match maybe_msg {
@@ -296,6 +345,12 @@ async fn run_ws_session(
                         match parse_packet(&bytes) {
                             Ok(MqttPacket::ConnAck { return_code }) => {
                                 if return_code != 0 {
+                                    if matches!(return_code, 4 | 5) {
+                                        gui::set_tray_state(
+                                            TrayState::CookieError,
+                                            "RustInbox — COOKIE BỊ TỪ CHỐI! Nhấp để cập nhật",
+                                        );
+                                    }
                                     return Err(anyhow!("MQTT CONNACK từ chối kết nối (mã = {})", return_code));
                                 }
                                 log_line("Đã kết nối MQTT LightSpeed thành công! Đang lắng nghe tin nhắn đến Page...");
@@ -381,28 +436,9 @@ async fn run_ws_session(
                                         }
                                         if meta.as_ref().map(|m| m.is_typing_stop).unwrap_or(false)
                                             && baseline_ready
-                                            && !pending_typing_sync
                                         {
-                                            pending_typing_sync = true;
-                                            let epoch_id = current_epoch_id();
-                                            let sync_payload = build_ls_database_sync_request(
-                                                bootstrap.app_id,
-                                                205,
-                                                next_ls_req_id,
-                                                epoch_id,
-                                                &bootstrap.ls_version,
-                                                None,
-                                                page_sync_params.as_deref(),
-                                            );
-                                            next_ls_req_id += 1;
-                                            let sync_pkt = build_publish_packet(
-                                                "/ls_req",
-                                                &sync_payload,
-                                                1,
-                                                Some(next_packet_id),
-                                            );
-                                            next_packet_id = next_packet_id.wrapping_add(1).max(1);
-                                            let _ = write.send(Message::Binary(sync_pkt)).await;
+                                            // Đợi 1.8 giây sau khi khách ngừng gõ để Facebook kịp ghi tin nhắn rồi mới đồng bộ
+                                            typing_sync_at = Some(time::Instant::now() + Duration::from_millis(1800));
                                         }
 
                                         let incoming = parse_ls_resp_with_mode(&payload, false);
@@ -423,6 +459,19 @@ async fn run_ws_session(
                                     } else if let Some(m) = meta {
                                         // Phản hồi DatabaseSync (request_id != null)
                                         let seq = m.seq_id;
+                                        let unread_opt = count_unread_threads(&payload);
+                                        let pid_label = bootstrap.page_id.as_deref().unwrap_or(&bootstrap.user_id);
+
+                                        // Cập nhật chấm đỏ theo trạng thái chưa đọc thực tế trên Facebook
+                                        // (tôn trọng thao tác nhấp chuột trái đánh dấu đã đọc cho tới khi có seq mới)
+                                        if let Some(unread_count) = unread_opt {
+                                            gui::sync_unread_state(
+                                                unread_count,
+                                                seq.unwrap_or(0),
+                                                pid_label,
+                                            );
+                                        }
+
                                         if !baseline_ready {
                                             let snapshot_items = parse_ls_resp_with_mode(&payload, true);
                                             for item in &snapshot_items {
@@ -444,15 +493,20 @@ async fn run_ws_session(
                                             last_seq_id = seq;
                                             baseline_ready = true;
                                             let seq_str = seq.map(|s| s.to_string()).unwrap_or_else(|| "?".to_string());
+                                            let unread_cnt = unread_opt.unwrap_or(0);
                                             log_line(&format!(
-                                                "Đồng bộ ban đầu OK (seq={}, đã nạp {} mục cũ). Sẵn sàng báo chuông tin nhắn mới!",
-                                                seq_str,
-                                                snapshot_items.len()
+                                                "Đồng bộ ban đầu OK (seq={}, {} chưa đọc). Sẵn sàng báo gõ mõ tin nhắn mới!",
+                                                seq_str, unread_cnt
                                             ));
+                                            if unread_opt.is_none() {
+                                                gui::set_tray_state(
+                                                    TrayState::Ok,
+                                                    &format!("RustInbox — Đang theo dõi Page {}", pid_label),
+                                                );
+                                            }
                                             gui::update_status(&format!(
-                                                "Đang chạy ngầm — Page {} (seq={})",
-                                                bootstrap.page_id.as_deref().unwrap_or(&bootstrap.user_id),
-                                                seq_str
+                                                "Đang chạy ngầm — Page {} ({} chưa đọc)",
+                                                pid_label, unread_cnt
                                             ));
                                             if cfg.debug_frames {
                                                 log_line(&format!("[DEBUG] Snapshot sp={:?}", m.sp));
@@ -575,7 +629,11 @@ pub fn handle_incoming_message(
         msg.message_id.as_deref().unwrap_or("?"),
         msg.text
     ));
-    gui::update_status(&format!("Tin mới: {}", truncate_chars(&msg.text, 60)));
+    gui::set_tray_state(
+        TrayState::Unread,
+        &format!("RustInbox — CÓ TIN CHƯA ĐỌC: {}", truncate_chars(&msg.text, 60)),
+    );
+    gui::update_status(&format!("Tin mới (chưa đọc): {}", truncate_chars(&msg.text, 60)));
 
     let repeats = cfg.bell_repeats;
     let show_toast = cfg.show_toast;
