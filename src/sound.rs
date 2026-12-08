@@ -1,6 +1,17 @@
 use anyhow::Result;
 use std::f32::consts::PI;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static CURRENT_VOLUME: AtomicU8 = AtomicU8::new(100);
+
+pub fn set_current_volume(vol: u8) {
+    CURRENT_VOLUME.store(vol.min(100), Ordering::SeqCst);
+}
+
+pub fn current_volume() -> u8 {
+    CURRENT_VOLUME.load(Ordering::SeqCst).min(100)
+}
 
 #[cfg(windows)]
 const SND_SYNC: u32 = 0x0000;
@@ -17,50 +28,49 @@ extern "system" {
     fn PlaySoundW(psz_sound: *const u16, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32;
 }
 
-/// Tổng hợp một tiếng gõ mõ gỗ ("cốc") với khoang rỗng đặc trưng và nhịp gõ dứt khoát
+/// Tổng hợp một tiếng gõ mõ gỗ ("CỐC!") to, vang, dứt khoát và rõ nét
 fn wooden_fish_hit(dt: f32, base_freq: f32) -> f32 {
-    if dt < 0.0 || dt > 0.24 {
+    if dt < 0.0 || dt > 0.28 {
         return 0.0;
     }
 
-    // Biên độ tấn công cực nhanh (1.2ms) rồi tắt gọn kiểu gỗ rỗng
-    let attack = (dt / 0.0012).min(1.0);
-
-    // Độ cao hơi rơi nhẹ ngay lúc dùi chạm gỗ tạo cảm giác "cốc" tự nhiên
-    let pitch_drop = 1.0 + 0.075 * (-dt * 140.0).exp();
+    let attack = (dt / 0.001).min(1.0);
+    let pitch_drop = 1.0 + 0.08 * (-dt * 130.0).exp();
     let f0 = base_freq * pitch_drop;
 
-    // Khoang gỗ chính (fundamental)
-    let body_env = attack * (-dt * 26.0).exp();
-    let body = 0.78 * (2.0 * PI * f0 * dt).sin();
+    // Khoang gỗ chính cộng hưởng mạnh & ấm hơn
+    let body_env = attack * (-dt * 18.5).exp();
+    let body = 1.05 * (2.0 * PI * f0 * dt).sin();
 
-    // Họa âm khoang rỗng không điều hòa (đặc trưng của mõ gỗ / woodblock)
-    let overtone1_env = attack * (-dt * 52.0).exp();
-    let overtone1 = 0.34 * (2.0 * PI * (f0 * 2.32) * dt).sin();
+    // Họa âm khoang rỗng đặc trưng của mõ gỗ
+    let overtone1_env = attack * (-dt * 38.0).exp();
+    let overtone1 = 0.52 * (2.0 * PI * (f0 * 2.31) * dt).sin();
 
-    let overtone2_env = attack * (-dt * 95.0).exp();
-    let overtone2 = 0.16 * (2.0 * PI * (f0 * 3.47) * dt).sin();
+    let overtone2_env = attack * (-dt * 72.0).exp();
+    let overtone2 = 0.26 * (2.0 * PI * (f0 * 3.46) * dt).sin();
 
-    // Tiếng dùi gỗ gõ sắc nét ở 3ms đầu
-    let click_env = attack * (-dt * 340.0).exp();
-    let click = 0.28 * (2.0 * PI * 2450.0 * dt).sin() + 0.15 * (2.0 * PI * 3680.0 * dt).sin();
+    // Tiếng dùi gỗ gõ sắc nét ở 3ms đầu giúp nghe rõ cả trong môi trường ồn
+    let click_env = attack * (-dt * 280.0).exp();
+    let click = 0.42 * (2.0 * PI * 2400.0 * dt).sin() + 0.22 * (2.0 * PI * 3600.0 * dt).sin();
 
     body_env * body + overtone1_env * overtone1 + overtone2_env * overtone2 + click_env * click
 }
 
-/// Tạo âm thanh gõ mõ 2 nhịp ("cốc - cốc") chuẩn WAV 44.1kHz 16-bit mono trong RAM
-pub fn generate_bell_wav() -> Vec<u8> {
+/// Tạo âm thanh gõ mõ 2 nhịp to rõ ("CỐC - CỐC!") chuẩn WAV 44.1kHz 16-bit mono theo âm lượng (0..=100)
+pub fn generate_bell_wav(volume: u8) -> Vec<u8> {
     let sample_rate: u32 = 44_100;
-    let duration_secs: f32 = 0.58;
+    let duration_secs: f32 = 0.62;
     let total_samples = (sample_rate as f32 * duration_secs) as usize;
     let mut pcm_bytes = Vec::with_capacity(total_samples * 2);
+    let vol_scale = (volume.min(100) as f32) / 100.0;
 
     for i in 0..total_samples {
         let t = i as f32 / sample_rate as f32;
-        // 2 nhịp gõ mõ gỗ rõ ràng: nhịp 1 (630 Hz) + nhịp 2 sau 0.22s (685 Hz)
-        let sample = wooden_fish_hit(t, 630.0) + wooden_fish_hit(t - 0.22, 685.0);
-        let clamped = (sample * 0.78).clamp(-1.0, 1.0);
-        let value = (clamped * i16::MAX as f32) as i16;
+        let raw = wooden_fish_hit(t, 640.0) + wooden_fish_hit(t - 0.22, 700.0);
+        // Khuếch đại mềm bằng tanh để tối đa độ to mà không bị rè méo tiếng
+        let boosted = (raw * 1.95).tanh();
+        let scaled = (boosted * vol_scale * 0.98).clamp(-1.0, 1.0);
+        let value = (scaled * i16::MAX as f32) as i16;
         pcm_bytes.extend_from_slice(&value.to_le_bytes());
     }
 
@@ -86,8 +96,12 @@ pub fn generate_bell_wav() -> Vec<u8> {
     wav
 }
 
-/// Phát tiếng gõ mõ báo tin trên PC (dùng file .wav riêng nếu có, ngược lại dùng tiếng mõ tích hợp)
+/// Phát tiếng gõ mõ báo tin trên PC theo mức âm lượng hiện tại
 pub fn ring_bell(custom_wav: Option<&Path>, repeats: u32) -> Result<()> {
+    let vol = current_volume();
+    if vol == 0 {
+        return Ok(());
+    }
     let times = repeats.max(1);
 
     #[cfg(windows)]
@@ -113,7 +127,7 @@ pub fn ring_bell(custom_wav: Option<&Path>, repeats: u32) -> Result<()> {
             }
         }
 
-        let wav = generate_bell_wav();
+        let wav = generate_bell_wav(vol);
         for _ in 0..times {
             unsafe {
                 PlaySoundW(
@@ -128,7 +142,7 @@ pub fn ring_bell(custom_wav: Option<&Path>, repeats: u32) -> Result<()> {
 
     #[cfg(not(windows))]
     {
-        let _ = (custom_wav, generate_bell_wav());
+        let _ = (custom_wav, generate_bell_wav(vol));
         for _ in 0..times {
             print!("\x07");
         }
@@ -142,7 +156,7 @@ mod tests {
 
     #[test]
     fn generates_valid_wav_header() {
-        let wav = generate_bell_wav();
+        let wav = generate_bell_wav(100);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert!(wav.len() > 40_000);

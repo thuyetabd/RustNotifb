@@ -450,6 +450,121 @@ fn collect_unread_from_threads(node: &Value, total: &mut usize, unread: &mut usi
     }
 }
 
+
+#[derive(Debug, Clone)]
+pub struct ThreadSummary {
+    pub thread_id: String,
+    pub last_activity_ms: i64,
+    pub last_read_ms: i64,
+    pub snippet: String,
+    pub thread_name: Option<String>,
+    pub is_unread: bool,
+}
+
+/// Trích xuất danh sách toàn bộ hội thoại hộp thư từ các lệnh `deleteThenInsertThread`.
+/// Dùng chung một nguồn dữ liệu duy nhất cho cả chấm đỏ chưa đọc lẫn chuông & popup,
+/// đảm bảo không bao giờ xảy ra tình trạng hiện chấm đỏ mà không kêu chuông/popup.
+pub fn extract_threads_snapshot(raw: &[u8]) -> Vec<ThreadSummary> {
+    let Ok(text_str) = std::str::from_utf8(raw) else {
+        return Vec::new();
+    };
+    let trimmed = text_str.trim();
+    let Some(idx) = trimmed.find('{') else {
+        return Vec::new();
+    };
+    let Ok(outer) = serde_json::from_str::<OuterLsResp>(&trimmed[idx..]) else {
+        return Vec::new();
+    };
+
+    if !outer.sp.is_empty() && !outer.sp.iter().any(|op| op == "deleteThenInsertThread") {
+        return Vec::new();
+    }
+
+    let inner_val: Value = match outer.payload {
+        Some(Value::String(s)) => match serde_json::from_str(&s) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        },
+        Some(v @ Value::Object(_)) => v,
+        _ => return Vec::new(),
+    };
+
+    let mut threads = Vec::new();
+    collect_thread_summaries(&inner_val, &mut threads);
+    threads
+}
+
+fn collect_thread_summaries(node: &Value, out: &mut Vec<ThreadSummary>) {
+    if let Value::Array(arr) = node {
+        if arr.len() >= 10 && arr[1].as_str() == Some("deleteThenInsertThread") {
+            let args = &arr[2..];
+            let is_ignored_folder = args.iter().any(|v| {
+                matches!(
+                    v.as_str(),
+                    Some("archived") | Some("spam") | Some("other")
+                )
+            });
+            if !is_ignored_folder {
+                if let (Some(last_activity), Some(last_read)) =
+                    (parse_ls_i64(&args[0]), parse_ls_i64(&args[1]))
+                {
+                    if last_activity > 1_600_000_000_000 {
+                        // index 7 = ThreadKey theo cấu trúc LSDeleteThenInsertThread
+                        let thread_key = args
+                            .get(7)
+                            .and_then(parse_ls_i64)
+                            .filter(|&n| n > 100_000)
+                            .or_else(|| {
+                                args.iter()
+                                    .skip(2)
+                                    .filter_map(parse_ls_i64)
+                                    .find(|&n| {
+                                        n > 100_000
+                                            && !(1_600_000_000_000..=2_100_000_000_000)
+                                                .contains(&n)
+                                    })
+                            });
+
+                        if let Some(tid) = thread_key {
+                            let snippet = args
+                                .get(2)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| "[Tin nhắn / Hình ảnh mới]".to_string());
+
+                            let thread_name = args
+                                .get(3)
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+
+                            out.push(ThreadSummary {
+                                thread_id: tid.to_string(),
+                                last_activity_ms: last_activity,
+                                last_read_ms: last_read,
+                                snippet,
+                                thread_name,
+                                is_unread: last_activity > last_read,
+                            });
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for item in arr {
+            collect_thread_summaries(item, out);
+        }
+    } else if let Value::Object(map) = node {
+        for v in map.values() {
+            collect_thread_summaries(v, out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

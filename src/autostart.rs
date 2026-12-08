@@ -6,7 +6,9 @@ const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_APPROVED_PATH: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 #[cfg(windows)]
-const APP_VALUE_NAME: &str = "RustInbox";
+const APP_VALUE_NAME: &str = "RustNotifb";
+#[cfg(windows)]
+const LEGACY_VALUE_NAME: &str = "RustInbox";
 
 #[cfg(windows)]
 fn expected_command() -> Result<String> {
@@ -15,7 +17,7 @@ fn expected_command() -> Result<String> {
     Ok(format!("\"{}\" --tray", exe_path.display()))
 }
 
-/// Kiểm tra RustInbox có đang được đăng ký tự khởi động với ĐÚNG đường dẫn .exe hiện tại không
+/// Kiểm tra RustNotifb có đang được đăng ký tự khởi động với ĐÚNG đường dẫn .exe hiện tại không
 pub fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
@@ -41,7 +43,6 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 /// Đăng ký tự khởi động cùng Windows ở chế độ thu nhỏ xuống khay (--tray)
-/// Đồng thời xóa cờ vô hiệu hóa (nếu có) trong StartupApproved\Run của Windows 10/11
 pub fn install_autostart() -> Result<String> {
     #[cfg(windows)]
     {
@@ -56,10 +57,12 @@ pub fn install_autostart() -> Result<String> {
             .context("Không thể mở khóa Registry Run")?;
         key.set_value(APP_VALUE_NAME, &command)
             .context("Không thể ghi giá trị tự khởi động vào Registry")?;
+        // Dọn khóa cũ RustInbox nếu còn sót lại
+        let _ = key.delete_value(LEGACY_VALUE_NAME);
 
-        // Xóa trạng thái Disabled cũ trong Task Manager Startup (nếu có)
         if let Ok(approved) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_PATH, KEY_SET_VALUE) {
             let _ = approved.delete_value(APP_VALUE_NAME);
+            let _ = approved.delete_value(LEGACY_VALUE_NAME);
         }
 
         Ok(command)
@@ -81,9 +84,11 @@ pub fn remove_autostart() -> Result<()> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         if let Ok(key) = hkcu.open_subkey_with_flags(RUN_KEY_PATH, KEY_SET_VALUE) {
             let _ = key.delete_value(APP_VALUE_NAME);
+            let _ = key.delete_value(LEGACY_VALUE_NAME);
         }
         if let Ok(approved) = hkcu.open_subkey_with_flags(STARTUP_APPROVED_PATH, KEY_SET_VALUE) {
             let _ = approved.delete_value(APP_VALUE_NAME);
+            let _ = approved.delete_value(LEGACY_VALUE_NAME);
         }
         Ok(())
     }

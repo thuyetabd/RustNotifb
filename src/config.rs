@@ -13,15 +13,19 @@ pub struct AppConfig {
     #[serde(default)]
     pub page_id: Option<String>,
 
-    /// Đường dẫn file âm thanh .wav tùy chỉnh (để null sẽ dùng tiếng chuông tích hợp sẵn)
+    /// Đường dẫn file âm thanh .wav tùy chỉnh (để null sẽ dùng tiếng gõ mõ tích hợp sẵn)
     #[serde(default)]
     pub bell_wav_path: Option<String>,
 
-    /// Số lần reo chuông mỗi khi có tin nhắn mới
+    /// Số lần gõ mõ mỗi khi có tin nhắn mới
     #[serde(default = "default_bell_repeats")]
     pub bell_repeats: u32,
 
-    /// Hiển thị thông báo góc màn hình Windows (Toast Notification)
+    /// Âm lượng chuông gõ mõ (0 - 100)
+    #[serde(default = "default_bell_volume")]
+    pub bell_volume: u8,
+
+    /// Hiển thị thông báo góc màn hình Windows
     #[serde(default = "default_true")]
     pub show_toast: bool,
 
@@ -50,6 +54,10 @@ fn default_bell_repeats() -> u32 {
     1
 }
 
+fn default_bell_volume() -> u8 {
+    100
+}
+
 fn default_true() -> bool {
     true
 }
@@ -69,6 +77,7 @@ impl Default for AppConfig {
             page_id: None,
             bell_wav_path: None,
             bell_repeats: default_bell_repeats(),
+            bell_volume: default_bell_volume(),
             show_toast: true,
             ignore_sender_ids: Vec::new(),
             reconnect_base_secs: default_reconnect_secs(),
@@ -85,9 +94,17 @@ impl AppConfig {
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("Không thể đọc file cấu hình: {}", path.display()))?;
-        let cfg: AppConfig = serde_json::from_str(&raw)
+        let mut cfg: AppConfig = serde_json::from_str(&raw)
             .with_context(|| format!("File cấu hình JSON không hợp lệ: {}", path.display()))?;
+        cfg.bell_volume = cfg.bell_volume.min(100);
         Ok(cfg)
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(path, json)
+            .with_context(|| format!("Không thể lưu file cấu hình: {}", path.display()))?;
+        Ok(())
     }
 
     pub fn resolve_relative(&self, base_dir: &Path, target: &str) -> PathBuf {

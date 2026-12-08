@@ -25,9 +25,9 @@ use ws_client::log_line;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "rustinbox",
+    name = "rustnotifb",
     version,
-    about = "Báo gõ mõ & thông báo khi có tin nhắn đến Fanpage Facebook bằng cookie"
+    about = "RustNotifb — Báo gõ mõ & thông báo khi có tin nhắn đến Fanpage Facebook bằng cookie"
 )]
 struct Cli {
     /// Đường dẫn file cấu hình JSON (mặc định: config.json cạnh file .exe)
@@ -101,6 +101,7 @@ fn main() -> Result<()> {
     if cli.debug {
         cfg.debug_frames = true;
     }
+    sound::set_current_volume(cfg.bell_volume);
 
     let custom_wav = cfg
         .bell_wav_path
@@ -110,7 +111,7 @@ fn main() -> Result<()> {
     if cli.test_bell {
         log_line("Đang thử phát tiếng gõ mõ...");
         let _ = show_windows_toast(
-            "RustInbox — Kiểm tra tiếng mõ",
+            "RustNotifb — Kiểm tra tiếng mõ",
             "Nhấp vào thông báo để mở Meta Business Suite!",
         );
         ring_bell(custom_wav.as_deref(), cfg.bell_repeats)?;
@@ -126,7 +127,6 @@ fn main() -> Result<()> {
     let cookies_path = cfg.resolve_relative(&base_dir, &cfg.cookies_path);
     let (reload_tx, reload_rx) = watch::channel(0u64);
 
-    // Chạy nền Tokio gọn nhẹ (chỉ 2 worker thread, tiêu thụ ~5-8 MB RAM)
     let bg_cfg = cfg.clone();
     let bg_cookies = cookies_path.clone();
     let bg_wav = custom_wav.clone();
@@ -143,12 +143,12 @@ fn main() -> Result<()> {
 
     #[cfg(windows)]
     {
-        gui::run_gui(cfg, cookies_path, custom_wav, cli.tray, reload_tx);
+        gui::run_gui(cfg, cfg_path, cookies_path, custom_wav, cli.tray, reload_tx);
     }
 
     #[cfg(not(windows))]
     {
-        let _ = reload_tx;
+        let _ = (reload_tx, cfg_path);
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }

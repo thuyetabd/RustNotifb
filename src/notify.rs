@@ -1,5 +1,9 @@
 use anyhow::Result;
 
+pub const COOKIE_EDITOR_EXT_URL: &str =
+    "https://chromewebstore.google.com/detail/cookie-editor/hlkenndednhfkekhgcdicdfddnkalmdm";
+pub const GITHUB_REPO_URL: &str = "https://github.com/thuyetabd/RustNotifb";
+
 /// Tạo URL hộp thư Meta Business Suite (mở thẳng hội thoại của người gửi nếu có thread_id)
 pub fn business_suite_url(
     page_id: Option<&str>,
@@ -28,13 +32,8 @@ pub fn business_suite_url(
     }
 }
 
-/// Mở hộp thư Meta Business Suite (hoặc thẳng hội thoại người gửi) bằng trình duyệt mặc định
-pub fn open_business_suite(
-    page_id: Option<&str>,
-    business_id: Option<&str>,
-    selected_item_id: Option<&str>,
-) {
-    let url = business_suite_url(page_id, business_id, selected_item_id);
+/// Mở bất kỳ đường dẫn web nào bằng trình duyệt mặc định của Windows
+pub fn open_url(url: &str) {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -45,7 +44,7 @@ pub fn open_business_suite(
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let target: Vec<u16> = std::ffi::OsStr::new(&url)
+        let target: Vec<u16> = std::ffi::OsStr::new(url)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -66,6 +65,16 @@ pub fn open_business_suite(
     {
         println!("[OPEN URL] {}", url);
     }
+}
+
+/// Mở hộp thư Meta Business Suite (hoặc thẳng hội thoại người gửi) bằng trình duyệt mặc định
+pub fn open_business_suite(
+    page_id: Option<&str>,
+    business_id: Option<&str>,
+    selected_item_id: Option<&str>,
+) {
+    let url = business_suite_url(page_id, business_id, selected_item_id);
+    open_url(&url);
 }
 
 /// Hiển thị thông báo góc màn hình Windows (nhấp vào sẽ mở Meta Business Suite)
