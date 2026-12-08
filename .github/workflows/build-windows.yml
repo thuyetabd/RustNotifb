@@ -1,4 +1,4 @@
-name: Build RustInbox Windows EXE
+name: Build RustNotifb Windows EXE
 
 on:
   push:
@@ -21,11 +21,11 @@ jobs:
       - name: Build Windows x64 release executable
         run: cargo build --release
 
-      - name: Upload rustinbox.exe artifact
+      - name: Upload rustnotifb.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rustinbox-windows-x64
+          name: rustnotifb-windows-x64
           path: |
-            target/release/rustinbox.exe
+            target/release/rustnotifb.exe
             config.example.json
             cookies.example.json
