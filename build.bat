@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-echo === Dang bien dich RustInbox (.exe cho Windows x64) ===
+echo === Dang bien dich RustNotifb (.exe cho Windows x64) ===
 where cargo >nul 2>&1
 if errorlevel 1 (
     echo [LOI] Khong tim thay Rust/Cargo.
@@ -25,6 +25,6 @@ if errorlevel 1 (
 
 echo.
 echo === THANH CONG! ===
-echo File EXE nam tai: target\release\rustinbox.exe
-echo Copy rustinbox.exe, config.json va cookies.json vao cung thu muc de chay.
+echo File EXE nam tai: target\release\rustnotifb.exe
+echo Copy rustnotifb.exe, config.json va cookies.json vao cung thu muc de chay.
 pause

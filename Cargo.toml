@@ -1,8 +1,8 @@
 [package]
-name = "rustinbox"
+name = "rustnotifb"
 version = "1.0.2"
 edition = "2021"
-description = "Lightweight Windows tray notifier for Facebook Page Messenger via cookies and LightSpeed WebSocket"
+description = "RustNotifb — Lightweight Windows tray notifier for Facebook Page Messenger via cookies and LightSpeed WebSocket"
 
 [dependencies]
 anyhow = "1"
@@ -28,6 +28,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

@@ -3,6 +3,7 @@
   "page_id": null,
   "bell_wav_path": null,
   "bell_repeats": 1,
+  "bell_volume": 100,
   "show_toast": true,
   "ignore_sender_ids": [],
   "reconnect_base_secs": 5,
